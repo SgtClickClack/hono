@@ -1261,3 +1261,86 @@ describe('ssgParams', () => {
     expect(fsMock.writeFile).toHaveBeenCalledWith('static/shops/shop1.html', 'shop1')
   })
 })
+
+describe('toSSG non-Error rejections', () => {
+  it('should return success: false when afterResponseHook throws a string', async () => {
+    const app = new Hono().get('/', (c) => c.text('hello'))
+    const fsMock: FileSystemModule = {
+      writeFile: vi.fn(() => Promise.resolve()),
+      mkdir: vi.fn(() => Promise.resolve()),
+    }
+
+    const result = await toSSG(app, fsMock, {
+      plugins: [
+        {
+          afterResponseHook: async () => {
+            throw 'cancelled'
+          },
+        },
+      ],
+    })
+
+    expect(result.success).toBe(false)
+    expect(result.files).toEqual([])
+    expect(result.error).toBeInstanceOf(Error)
+    expect(result.error?.message).toBe('cancelled')
+    expect(fsMock.writeFile).not.toHaveBeenCalled()
+  })
+
+  it('should return success: false when writeFile rejects with a string or empty string', async () => {
+    for (const reason of ['disk full', '']) {
+      const app = new Hono().get('/', (c) => c.text('hello'))
+      const fsMock: FileSystemModule = {
+        writeFile: vi.fn(() => Promise.reject(reason)),
+        mkdir: vi.fn(() => Promise.resolve()),
+      }
+
+      const result = await toSSG(app, fsMock)
+
+      expect(result.success).toBe(false)
+      expect(result.files).toEqual([])
+      expect(result.error).toBeInstanceOf(Error)
+      expect(result.error?.message).toBe(reason)
+    }
+  })
+
+  it('should not emit unhandledRejection when a later route rejects with a rejecting thenable', async () => {
+    const app = new Hono()
+      .get('/first', (c) => c.text('first'))
+      .get('/second', (c) => c.text('second'))
+
+    let calls = 0
+    const fsMock: FileSystemModule = {
+      mkdir: vi.fn(() => Promise.resolve()),
+      writeFile: vi.fn(() => {
+        calls++
+        if (calls === 1) {
+          return Promise.reject(new Error('first failed'))
+        }
+        const rejectingThenable = {
+          then(_resolve: unknown, reject: (err: Error) => void) {
+            reject(new Error('thenable rejected'))
+          },
+        }
+        return Promise.reject(rejectingThenable)
+      }),
+    }
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const result = await toSSG(app, fsMock)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      expect(result.success).toBe(false)
+      expect(result.files).toEqual([])
+      expect(result.error?.message).toBe('first failed')
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+})
